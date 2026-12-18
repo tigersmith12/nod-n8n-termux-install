@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Read-only inventory for the old nod VM and the newer n8n VM.
+set -eu
+usage() {
+    cat <<'HELP'
+Usage: bash scripts/n8n-diagnose [--guest] [--ssh-user USER] [--ssh-port PORT]
+
+Writes a private diagnostic report in your home directory; never uploads it.
+By default no SSH connection is made. --guest asks SSH to connect to the
+already-running VM on 127.0.0.1 (old default user root, port 2222); no VM is
+started or stopped. SSH host key must already be trusted. Usernames and
+ports can be customized. Review the report before sharing; it may still
+contain sensitive operational information. No workflow content is collected.
+HELP
+}
+guest=0; user=root; port=2222
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --guest) guest=1; shift ;;
+        --ssh-user) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; user=$2; shift 2 ;;
+        --ssh-port) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; port=$2; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+case "$user" in ''|*[!a-zA-Z0-9_-]*) echo 'Invalid SSH user' >&2; exit 2;; esac
+case "$port" in ''|*[!0-9]*) echo 'Invalid SSH port' >&2; exit 2;; esac
+[ ${#port} -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { echo 'Invalid SSH port' >&2; exit 2; }
+umask 077
+report=$(mktemp "$HOME/n8n-diagnostic.XXXXXXXX.txt") || exit 1
+# No arbitrary directory listing, environment files, logs, IP addresses, command
+# lines, database contents, SSH keys, or workflow names are included.
+{
+    echo 'n8n local diagnostic (review before sharing)'
+    echo 'Times, counts and configuration indicators can still be sensitive.'
+    printf 'UTC: '; date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unavailable
+    printf 'Architecture: '; uname -m 2>/dev/null || echo unavailable
+    printf 'Kernel: '; uname -r 2>/dev/null || echo unavailable
+    printf 'Home filesystem space (KiB total/used/available): '
+    df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $2, $3, $4; found=1} END {if (!found) print "unavailable"}'
+    echo
+    echo 'Known paths (existence and disk file size only; custom paths are not discovered):'
+    for rel in nod-vm/nod-disk.qcow2 .local/share/nod .local/share/n8n-termux/vm/alpine.qcow2 .local/share/n8n-termux/vm/alpine-base.qcow2 .local/bin/n8n-open .local/bin/vm-on .local/bin/vm-off .local/bin/n8n-vm; do
+        if [ -f "$HOME/$rel" ]; then
+            size=$(wc -c < "$HOME/$rel" 2>/dev/null | tr -d ' ' || true)
+            printf '%s: file, bytes=%s\n' "$rel" "${size:-unknown}"
+        elif [ -d "$HOME/$rel" ]; then printf '%s: directory\n' "$rel"
+        else printf '%s: absent\n' "$rel"; fi
+    done
+    echo
+    echo 'Local software availability:'
+    for cmd in qemu-system-aarch64 qemu-img ssh nmap curl docker sqlite3; do
+        if command -v "$cmd" >/dev/null 2>&1; then printf '%s: available\n' "$cmd"; else printf '%s: missing\n' "$cmd"; fi
+    done
+    printf 'QEMU process count (approximate): '
+    ps -A -o args= 2>/dev/null | awk '/[q]emu-system-aarch64/ && !/awk/ {n++} END {print n+0}' || echo unavailable
+    echo 'QEMU configuration indicators (visible processes only):'
+    found=0
+    for cmdline in /proc/[0-9]*/cmdline; do
+        [ -r "$cmdline" ] || continue
+        args=()
+        while IFS= read -r -d '' arg; do args+=("$arg"); done < "$cmdline" 2>/dev/null || true
+        [ "${#args[@]}" -gt 0 ] || continue
+        case "${args[0]##*/}" in qemu-system-aarch64) ;; *) continue;; esac
+        found=$((found + 1)); ram=unknown; cpus=unknown; accel=unknown; public_forward=no
+        for ((i=1; i<${#args[@]}; i++)); do
+            arg=${args[i]}
+            case "$arg" in
+                -m) value=${args[i+1]:-}; case "$value" in ''|*[!0-9MGmg]*) ;; *) ram=$value;; esac ;;
+                -smp) value=${args[i+1]:-}; case "$value" in ''|*[!0-9]*) ;; *) cpus=$value;; esac ;;
+                -accel) case "${args[i+1]:-}" in tcg*) accel=tcg;; kvm*) accel=kvm;; esac ;;
+                *hostfwd=tcp::*|*,hostfwd=tcp::*) public_forward=yes ;;
+            esac
+        done
+        printf 'QEMU #%s: RAM=%s CPUs=%s acceleration=%s unrestricted-host-forward=%s\n' "$found" "$ram" "$cpus" "$accel" "$public_forward"
+    done
+    [ "$found" -gt 0 ] || echo 'No readable QEMU command lines found (Android may restrict /proc).'
+    if command -v nmap >/dev/null 2>&1; then
+        for p in 2222 4310; do
+            state=$(nmap -n -sT -PN -p "$p" 127.0.0.1 2>/dev/null | awk -v p="$p/tcp" '$1==p {print $2; exit}')
+            printf 'Local TCP %s: %s\n' "$p" "${state:-unknown}"
+        done
+    else echo 'Local TCP ports: unknown (nmap unavailable)'; fi
+    if command -v curl >/dev/null 2>&1; then
+        code=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:4310/healthz 2>/dev/null || true)
+        printf 'Local n8n health endpoint HTTP code: %s\n' "${code:-unknown}"
+    fi
+    echo
+    if [ "$guest" -eq 1 ]; then
+        echo 'Guest checks (the already-running VM only):'
+        if command -v ssh >/dev/null 2>&1; then
+            # Host keys are checked, and no password or private key is recorded.
+            # stdin supplies a fixed script; SSH prompts via /dev/tty when available.
+            if ssh -T -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o NumberOfPasswordPrompts=1 -p "$port" "$user@127.0.0.1" 'sh -s' <<'GUEST'
+set -u
+printf 'Guest architecture: '; uname -m 2>/dev/null || echo unavailable
+for p in /opt/n8n/docker-compose.yml /opt/n8n/compose.yml /opt/n8n/.env /root/.n8n/database.sqlite; do
+    if [ -f "$p" ]; then printf '%s: present\n' "$p"; else printf '%s: absent or inaccessible\n' "$p"; fi
+done
+if command -v docker >/dev/null 2>&1; then
+    echo 'Docker CLI: available'
+    dc() { docker "$@"; }
+    if ! docker info >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then dc() { sudo -n docker "$@"; }; fi
+    if dc info >/dev/null 2>&1; then
+        echo 'Docker daemon: reachable'
+        for service in n8n n8n-runners sandbox-api sandbox-runner-1 searxng; do
+            count=$(dc ps --filter "label=com.docker.compose.service=$service" --format '{{.ID}}' 2>/dev/null | awk 'END {print NR+0}')
+            printf 'Running Compose service %s count: %s\n' "$service" "$count"
+        done
+        printf 'Running container count: '
+        dc ps -q 2>/dev/null | awk 'END {print NR+0}'
+    else echo 'Docker daemon: unavailable or permission denied'; fi
+    if dc compose version >/dev/null 2>&1; then echo 'Docker Compose v2: available'; else echo 'Docker Compose v2: unavailable'; fi
+else echo 'Docker CLI: unavailable'; fi
+printf 'Guest root filesystem (KiB total/used/available): '
+df -Pk / 2>/dev/null | awk 'NR==2 {print $2, $3, $4; found=1} END {if (!found) print "unavailable"}'
+echo 'Workflow contents and credentials: not collected'
+GUEST
+            then echo 'Guest SSH: completed'; else echo 'Guest SSH: failed (check VM, SSH host key, authentication, user and port)'; fi
+        else echo 'Guest SSH: unavailable (ssh missing)'; fi
+    else echo 'Guest checks: not requested (use --guest for an existing running VM)'; fi
+} > "$report"
+printf 'Report saved privately: %s\n' "$report"
+printf 'Review it before sharing; no data was uploaded. Workflow contents and credentials were not collected.\n'

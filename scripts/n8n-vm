@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Runtime for the Alpine/aarch64 QEMU route. Install as ~/.local/bin/n8n-vm.
+set -u
+
+CONFIG_DIR="${N8N_CONFIG_DIR:-$HOME/.config/n8n-termux}"
+STATE_DIR="${N8N_STATE_DIR:-$HOME/.local/share/n8n-termux}"
+VM_CONFIG="$CONFIG_DIR/vm.conf"
+[ -f "$VM_CONFIG" ] || { printf '[vm] ERROR: missing %s; rerun bash install.sh --vm\n' "$VM_CONFIG" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$VM_CONFIG"
+
+VM_DIR="${VM_DIR:-$STATE_DIR/vm}"
+DISK="${DISK:-$VM_DIR/alpine.qcow2}"
+BASE_IMAGE="${BASE_IMAGE:-$VM_DIR/alpine-base.qcow2}"
+SEED="${SEED:-$VM_DIR/seed.iso}"
+UEFI_CODE="${UEFI_CODE:-}"
+UEFI_VARS="${UEFI_VARS:-$VM_DIR/edk2-vars.fd}"
+SSH_KEY="${SSH_KEY:-$VM_DIR/id_ed25519}"
+SSH_PORT="${SSH_PORT:-2222}"
+HTTP_PORT="${HTTP_PORT:-4310}"
+GUEST_HTTP_PORT="${GUEST_HTTP_PORT:-5678}"
+VM_RAM="${VM_RAM:-4096}"
+VM_CPUS="${VM_CPUS:-2}"
+VM_ACCEL="${VM_ACCEL:-tcg}"
+VM_CPU="${VM_CPU:-max}"
+PIDFILE="${PIDFILE:-$VM_DIR/qemu.pid}"
+QEMU_LOG="${QEMU_LOG:-$VM_DIR/qemu.log}"
+CONSOLE_LOG="${CONSOLE_LOG:-$VM_DIR/console.log}"
+SERIAL_SOCK="${SERIAL_SOCK:-$VM_DIR/serial.sock}"
+MONITOR="${MONITOR:-$VM_DIR/monitor.sock}"
+KNOWN_HOSTS="${KNOWN_HOSTS:-$VM_DIR/known_hosts}"
+mkdir -p "$VM_DIR"
+
+log()  { printf '[vm] %s\n' "$*"; }
+warn() { printf '[vm] WARNING: %s\n' "$*" >&2; }
+
+read_pid() {
+    local pid=""
+    [ -f "$PIDFILE" ] && pid="$(cat "$PIDFILE" 2>/dev/null)"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$pid"
+}
+
+qemu_running() {
+    local pid
+    pid="$(read_pid)" || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    # Avoid signalling an unrelated process if a stale PID was reused. Fail
+    # closed when the same-UID Android process command line cannot be read.
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    local cmdline
+    cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+    case "$cmdline" in *qemu-system-aarch64*) return 0 ;; *) return 1 ;; esac
+}
+
+port_open() {
+    local port="$1"
+    if command -v nmap >/dev/null 2>&1; then
+        nmap -n -sT -PN --max-retries 0 --host-timeout 3s -p "$port" 127.0.0.1 2>/dev/null \
+            | awk -v p="$port" '$1 == p "/tcp" && $2 == "open" { found=1 } END { exit !found }'
+    else
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
+    fi
+}
+
+ssh_guest() {
+    command -v ssh >/dev/null 2>&1 || return 1
+    ssh -i "$SSH_KEY" -p "$SSH_PORT" \
+        -o BatchMode=yes \
+        -o ConnectTimeout=5 \
+        -o ConnectionAttempts=1 \
+        -o ServerAliveInterval=5 \
+        -o ServerAliveCountMax=2 \
+        -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$KNOWN_HOSTS" \
+        -o GlobalKnownHostsFile=/dev/null \
+        n8n@127.0.0.1 "$@"
+}
+
+start_vm() {
+    local pid accel cpu
+    if qemu_running; then
+        log "QEMU is already running (PID $(read_pid))."
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    command -v qemu-system-aarch64 >/dev/null 2>&1 || { warn "qemu-system-aarch64 is missing"; return 1; }
+    for file in "$DISK" "$SEED" "$UEFI_CODE" "$UEFI_VARS" "$SSH_KEY"; do
+        [ -f "$file" ] || { warn "Required file is missing: $file; rerun the VM installer."; return 1; }
+    done
+    if port_open "$HTTP_PORT" || port_open "$SSH_PORT"; then
+        warn "Port $HTTP_PORT or $SSH_PORT is already in use on 127.0.0.1; stop the other route/process first."
+        return 1
+    fi
+
+    accel="$VM_ACCEL"
+    cpu="$VM_CPU"
+    if [ "$accel" = kvm ]; then
+        [ -e /dev/kvm ] || { warn "VM_ACCEL=kvm was requested but /dev/kvm is unavailable; use the default tcg."; return 1; }
+        [ "$cpu" = max ] && cpu=host
+        accel=kvm
+    elif [ "$accel" = tcg ]; then
+        accel='tcg,thread=multi'
+    else
+        warn "VM_ACCEL must be tcg or kvm (requested: $VM_ACCEL)."
+        return 1
+    fi
+
+    local cmd=(
+        qemu-system-aarch64
+        -name n8n-phone
+        -machine "${VM_MACHINE:-virt,gic-version=3}"
+        -cpu "$cpu"
+        -smp "$VM_CPUS"
+        -m "$VM_RAM"
+        -accel "$accel"
+        -drive "if=pflash,format=raw,readonly=on,file=$UEFI_CODE"
+        -drive "if=pflash,format=raw,file=$UEFI_VARS"
+        -drive "file=$DISK,if=virtio,format=qcow2,cache=writeback"
+        -drive "file=$SEED,if=virtio,format=raw,readonly=on"
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22,hostfwd=tcp:127.0.0.1:${HTTP_PORT}-:${GUEST_HTTP_PORT}"
+        -device virtio-net-pci,netdev=net0
+        -device virtio-rng-pci
+        -display none
+        -chardev "socket,id=ser0,path=$SERIAL_SOCK,server=on,wait=off,logfile=$CONSOLE_LOG"
+        -serial chardev:ser0
+        -monitor "unix:$MONITOR,server,nowait"
+    )
+    rm -f "$MONITOR" "$SERIAL_SOCK"
+    log "Starting QEMU: ${VM_RAM} MB RAM, $VM_CPUS vCPU, $VM_ACCEL; http://127.0.0.1:$HTTP_PORT -> guest:$GUEST_HTTP_PORT"
+    if command -v setsid >/dev/null 2>&1; then
+        nohup setsid "${cmd[@]}" >>"$QEMU_LOG" 2>&1 </dev/null &
+    else
+        nohup "${cmd[@]}" >>"$QEMU_LOG" 2>&1 </dev/null &
+    fi
+    pid=$!
+    printf '%s\n' "$pid" >"$PIDFILE"
+    sleep 3
+    if ! qemu_running; then
+        warn "QEMU exited during startup; recent output follows."
+        tail -n 40 "$QEMU_LOG" 2>/dev/null || true
+        rm -f "$PIDFILE"
+        return 1
+    fi
+    log "QEMU PID $pid is running. Cloud-init and the first Docker image pull may take a long time on TCG."
+}
+
+stop_vm() {
+    local pid i
+    if ! qemu_running; then
+        rm -f "$PIDFILE"
+        log "QEMU is not running."
+        return 0
+    fi
+    pid="$(read_pid)"
+    log "Stopping Compose services and requesting a clean guest poweroff..."
+    if ssh_guest 'true' >/dev/null 2>&1; then
+        ssh_guest 'if [ -f /opt/n8n/compose.yml ]; then sudo -n docker compose -f /opt/n8n/compose.yml down --remove-orphans; fi; sudo -n poweroff' >/dev/null 2>&1 || true
+    else
+        warn "SSH is not ready; cannot run the guest's clean Compose shutdown."
+    fi
+    i=0
+    while [ "$i" -lt 30 ] && qemu_running; do
+        sleep 2
+        i=$((i + 1))
+    done
+    if qemu_running; then
+        warn "Guest did not power off within 60s; sending SIGTERM only to QEMU PID $pid."
+        kill "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 5 ] && qemu_running; do sleep 1; i=$((i + 1)); done
+    fi
+    if qemu_running; then
+        if [ "${N8N_VM_FORCE:-0}" = 1 ]; then
+            warn "N8N_VM_FORCE=1: sending SIGKILL to QEMU PID $pid; disk corruption is possible."
+            kill -9 "$pid" 2>/dev/null || true
+        else
+            warn "QEMU is still running. Run 'env N8N_VM_FORCE=1 n8n-vm stop' only if a clean shutdown is impossible."
+            return 1
+        fi
+    fi
+    rm -f "$PIDFILE"
+    log "QEMU stopped; the qcow2 disk and Docker volumes were preserved."
+}
+
+status_vm() {
+    local rc=0
+    if qemu_running; then
+        log "QEMU: running (PID $(read_pid))"
+    else
+        log "QEMU: not running"
+        rc=1
+    fi
+    if curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 "http://127.0.0.1:$HTTP_PORT/healthz" >/dev/null 2>&1; then
+        log "n8n HTTP: ready at http://127.0.0.1:$HTTP_PORT"
+    else
+        log "n8n HTTP: not ready at http://127.0.0.1:$HTTP_PORT"
+        rc=1
+    fi
+    return "$rc"
+}
+
+logs_vm() {
+    local lines="${N8N_LOG_LINES:-80}"
+    case "$lines" in ''|*[!0-9]*) lines=80 ;; esac
+    printf '%s\n' '--- QEMU stderr ---'
+    tail -n "$lines" "$QEMU_LOG" 2>/dev/null || printf 'No QEMU log yet.\n'
+    printf '%s\n' '--- Guest serial console ---'
+    tail -n "$lines" "$CONSOLE_LOG" 2>/dev/null || printf 'No serial log yet.\n'
+    if ssh_guest 'true' >/dev/null 2>&1; then
+        printf '%s\n' '--- Guest setup ---'
+        ssh_guest "tail -n $lines /var/log/n8n-guest-setup.log 2>/dev/null || true" || true
+        printf '%s\n' '--- Compose status ---'
+        ssh_guest 'sudo -n docker compose -f /opt/n8n/compose.yml ps 2>/dev/null || true' || true
+    fi
+}
+
+console_vm() {
+    command -v socat >/dev/null 2>&1 || { warn "socat is missing; install it with pkg install -y socat"; return 1; }
+    [ -S "$SERIAL_SOCK" ] || { warn "The serial socket is not available; start the VM first."; return 1; }
+    log "Attaching to the guest serial console; press Ctrl+C to detach (QEMU keeps running)."
+    socat - "unix-connect:$SERIAL_SOCK"
+}
+
+case "${1:-help}" in
+    start) start_vm ;;
+    stop) stop_vm ;;
+    restart) stop_vm && start_vm ;;
+    status) status_vm ;;
+    logs) logs_vm ;;
+    console) console_vm ;;
+    ssh)
+        shift
+        if [ "$#" -eq 0 ]; then ssh_guest; else ssh_guest "$@"; fi
+        ;;
+    help|-h|--help)
+        cat <<'EOF'
+Usage (single-line commands in fish or bash):
+  n8n-vm start
+  n8n-vm stop
+  n8n-vm restart
+  n8n-vm status
+  n8n-vm logs
+  n8n-vm console
+  n8n-vm ssh
+  n8n-vm ssh 'sudo docker compose -f /opt/n8n/compose.yml ps'
+The normal user-facing launcher is n8n-up vm / n8n-down vm.
+EOF
+        ;;
+    *) warn "Unknown action: $1"; exit 2 ;;
+esac

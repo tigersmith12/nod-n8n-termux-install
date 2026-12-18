@@ -1,0 +1,20 @@
+# User state and downloaded mobile VM artifacts must never be committed.
+.env
+*.env
+!.env.example
+*.qcow2
+*.qcow2.part
+*.iso
+*.fd
+*.pid
+*.log
+*.img
+*.tar
+*.tar.gz
+*.tgz
+node_modules/
+.n8n/
+.DS_Store
+
+# Diagnostic reports may contain private operational details.
+n8n-diagnostic.*.txt

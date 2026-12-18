@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# vm-on / vm-off: opt-in Android phantom-process configuration over local ADB.
+# No root is used. Only loopback targets are accepted by this helper.
+set -u
+
+ADB_BIN="${ADB_BIN:-adb}"
+NMAP_BIN="${NMAP_BIN:-nmap}"
+CONFIG_DIR="${N8N_CONFIG_DIR:-$HOME/.config/n8n-termux}"
+TARGET_FILE="$CONFIG_DIR/adb-target"
+mkdir -p "$CONFIG_DIR"
+
+note() { printf '[adb] %s\n' "$*" >&2; }
+warn() { printf '[adb] WARNING: %s\n' "$*" >&2; }
+
+valid_port() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+normalize_target() {
+    local input="$1" port
+    case "$input" in
+        127.0.0.1:*|localhost:*)
+            port="${input##*:}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    valid_port "$port" || return 1
+    printf '127.0.0.1:%s\n' "$port"
+}
+
+target_ready() {
+    local target="$1" release
+    "$ADB_BIN" -s "$target" get-state 2>/dev/null | grep -qx 'device' || return 1
+    release="$("$ADB_BIN" -s "$target" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r\n')"
+    [ -n "$release" ]
+}
+
+connect_target() {
+    local target="$1"
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 10 "$ADB_BIN" connect "$target" >/dev/null 2>&1 || true
+    else
+        "$ADB_BIN" connect "$target" >/dev/null 2>&1 || true
+    fi
+    target_ready "$target"
+}
+
+remember_target() {
+    local target="$1" tmp="$TARGET_FILE.tmp"
+    printf '%s\n' "$target" >"$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$TARGET_FILE"
+}
+
+try_target() {
+    local candidate="$1" target
+    target="$(normalize_target "$candidate")" || return 1
+    if connect_target "$target"; then
+        remember_target "$target"
+        printf '%s\n' "$target"
+        return 0
+    fi
+    return 1
+}
+
+existing_targets() {
+    # Only parse loopback devices; never accidentally select a phone or
+    # emulator attached to another machine.
+    "$ADB_BIN" devices 2>/dev/null | awk '
+        NR > 1 && $2 == "device" && $1 ~ /^(127\.0\.0\.1|localhost):[0-9]+$/ {
+            print $1
+        }'
+    if [ -f "$TARGET_FILE" ]; then
+        local saved
+        while IFS= read -r saved; do
+            normalize_target "$saved" 2>/dev/null || true
+        done <"$TARGET_FILE"
+    fi
+}
+
+mdns_targets() {
+    "$ADB_BIN" mdns services 2>/dev/null \
+        | grep -oE '(127\.0\.0\.1|localhost):[0-9]+' \
+        | sort -u
+}
+
+nmap_targets() {
+    local range="$1"
+    "$NMAP_BIN" -n -sT -PN --max-retries 1 --min-rate 2000 \
+        --host-timeout 20s -p "$range" 127.0.0.1 2>/dev/null \
+        | awk '$1 ~ /^[0-9]+\/tcp$/ && $2 == "open" {
+              sub(/\/tcp$/, "", $1); print $1
+          }' \
+        | head -n 16
+}
+
+scan_and_try() {
+    local range="$1" port target
+    note "Scanning only 127.0.0.1 ports $range for Wireless Debugging..."
+    while IFS= read -r port; do
+        [ -n "$port" ] || continue
+        valid_port "$port" || continue
+        # These are this project's own forwarded ports, not ADB candidates.
+        if [ "$port" = 4310 ] || [ "$port" = 2222 ]; then continue; fi
+        if target="$(try_target "127.0.0.1:$port")"; then
+            printf '%s\n' "$target"
+            return 0
+        fi
+    done < <(nmap_targets "$range")
+    return 1
+}
+
+discover() {
+    local manual="${1:-}" target candidate ephemeral="32768-60999" lo hi
+    command -v "$ADB_BIN" >/dev/null 2>&1 || {
+        warn "adb is missing; install android-tools in Termux."
+        return 1
+    }
+    if [ -n "$manual" ]; then
+        if target="$(try_target "$manual")"; then
+            printf '%s\n' "$target"
+            return 0
+        fi
+        warn "Could not use $manual. Check the connection port shown in Wireless Debugging."
+        return 1
+    fi
+
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        target="$(normalize_target "$candidate")" || continue
+        if target_ready "$target"; then
+            remember_target "$target"
+            printf '%s\n' "$target"
+            return 0
+        fi
+    done < <(existing_targets)
+
+    note "Trying fast mDNS discovery before any port scan..."
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        if target="$(try_target "$candidate")"; then
+            printf '%s\n' "$target"
+            return 0
+        fi
+    done < <(mdns_targets)
+
+    # Android 11+ normally chooses a port from the kernel ephemeral range.
+    # Read it when exposed, but keep a safe built-in fallback.
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
+        read -r lo hi </proc/sys/net/ipv4/ip_local_port_range || true
+        if valid_port "${lo:-}" && valid_port "${hi:-}" && [ "$lo" -lt "$hi" ]; then
+            ephemeral="$lo-$hi"
+        fi
+    fi
+
+    # The common range is cheap; the full ephemeral fallback handles devices
+    # that allocate outside 37000-44000. Both scans are loopback-only.
+    command -v "$NMAP_BIN" >/dev/null 2>&1 || {
+        warn "nmap is missing; install nmap in Termux, or pass 127.0.0.1:PORT explicitly."
+        return 1
+    }
+    if scan_and_try '5555,37000-44000'; then
+        # scan_and_try prints the selected target; return it through the
+        # command substitution in the caller without another scan.
+        return 0
+    fi
+    if [ "$ephemeral" != '32768-60999' ] || [ "${ADB_SCAN_FULL:-1}" = 1 ]; then
+        scan_and_try "$ephemeral"
+        return $?
+    fi
+    return 1
+}
+
+require_discovery() {
+    local target
+    if ! target="$(discover "${1:-}")"; then
+        cat >&2 <<'EOF'
+[adb] No authorized Wireless Debugging connection found on 127.0.0.1.
+  1. Enable Developer options and Wireless Debugging; approve a trusted Wi-Fi network.
+  2. Run adb-pair and enter the pairing port/code shown in the pairing dialog.
+  3. Return to the main Wireless Debugging screen and rerun vm-on.
+The pairing port and connection port are different. No root is required.
+EOF
+        return 1
+    fi
+    printf '%s\n' "$target"
+}
+
+rollback_target() {
+    local target="$1" rc=0
+    "$ADB_BIN" -s "$target" shell /system/bin/device_config delete activity_manager max_phantom_processes >/dev/null 2>&1 || rc=1
+    "$ADB_BIN" -s "$target" shell /system/bin/device_config set_sync_disabled_for_tests none >/dev/null 2>&1 || rc=1
+    return "$rc"
+}
+
+vm_on_abort() {
+    local target="$1" message="$2"
+    warn "$message"
+    if rollback_target "$target"; then
+        warn "Attempted rollback completed; run vm-status to confirm both defaults."
+    else
+        warn "Automatic rollback was incomplete; reconnect and run vm-off immediately."
+    fi
+    return 1
+}
+
+vm_on() {
+    local target value sync
+    target="$(require_discovery "${1:-}")" || return 1
+    note "Connected to $target; applying the two requested DeviceConfig values..."
+    if ! "$ADB_BIN" -s "$target" shell /system/bin/device_config set_sync_disabled_for_tests persistent; then
+        vm_on_abort "$target" "Could not set set_sync_disabled_for_tests persistent."
+        return 1
+    fi
+    if ! "$ADB_BIN" -s "$target" shell /system/bin/device_config put activity_manager max_phantom_processes 2147483647; then
+        vm_on_abort "$target" "Could not set max_phantom_processes."
+        return 1
+    fi
+    value="$("$ADB_BIN" -s "$target" shell /system/bin/device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '[:space:]')"
+    sync="$("$ADB_BIN" -s "$target" shell /system/bin/device_config is_sync_disabled_for_tests 2>/dev/null | tr -d '[:space:]')"
+    printf 'max_phantom_processes=%s\nsync_disabled=%s\n' "${value:-unknown}" "${sync:-unknown}"
+    if [ "$value" != 2147483647 ]; then
+        vm_on_abort "$target" "Android did not retain max_phantom_processes=2147483647 (read: ${value:-unknown})."
+        return 1
+    fi
+    if [ "$sync" != true ]; then
+        vm_on_abort "$target" "Android did not report DeviceConfig sync as disabled (read: ${sync:-unknown})."
+        return 1
+    fi
+    note "Enabled and verified. This is device-wide; run vm-off before major Android updates or if you want Android's normal rescue/rollback behavior."
+}
+
+vm_off() {
+    local target value sync manual="${1:-}"
+    # Do not launch a fresh scan just to turn a setting off unless the user
+    # explicitly supplies a recovery target. Otherwise use an existing connection.
+    target=""
+    if [ -n "$manual" ]; then
+        target="$(require_discovery "$manual")" || return 1
+    else
+        while IFS= read -r candidate; do
+            [ -n "$candidate" ] || continue
+            candidate="$(normalize_target "$candidate")" || continue
+            if target_ready "$candidate"; then target="$candidate"; break; fi
+        done < <(existing_targets)
+    fi
+    if [ -z "$target" ]; then
+        warn "No existing loopback ADB connection; connect Wireless Debugging and rerun vm-off, or pass 127.0.0.1:PORT."
+        return 1
+    fi
+    note "Restoring Android defaults on $target..."
+    "$ADB_BIN" -s "$target" shell /system/bin/device_config delete activity_manager max_phantom_processes 2>/dev/null || true
+    if ! "$ADB_BIN" -s "$target" shell /system/bin/device_config set_sync_disabled_for_tests none; then
+        warn "Could not re-enable DeviceConfig sync; check the ADB connection and Android version."
+        return 1
+    fi
+    value="$("$ADB_BIN" -s "$target" shell /system/bin/device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '[:space:]')"
+    sync="$("$ADB_BIN" -s "$target" shell /system/bin/device_config is_sync_disabled_for_tests 2>/dev/null | tr -d '[:space:]')"
+    printf 'max_phantom_processes=%s (null/default expected)\nsync_disabled=%s\n' "${value:-null}" "${sync:-unknown}"
+    if [ -n "$value" ] && [ "$value" != null ]; then
+        warn "max_phantom_processes is still $value; check the ADB shell permission."
+        return 1
+    fi
+    [ "$sync" = false ] || { warn "DeviceConfig sync did not return to its normal state."; return 1; }
+    note "Restored and verified. Wireless Debugging itself was not changed; turn it off in Android Settings when finished."
+}
+
+vm_status() {
+    local target value sync
+    target=""
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        candidate="$(normalize_target "$candidate")" || continue
+        if target_ready "$candidate"; then target="$candidate"; break; fi
+    done < <(existing_targets)
+    if [ -z "$target" ]; then
+        printf 'ADB loopback connection: not found\n'
+        return 1
+    fi
+    value="$("$ADB_BIN" -s "$target" shell /system/bin/device_config get activity_manager max_phantom_processes 2>/dev/null | tr -d '\r\n')"
+    sync="$("$ADB_BIN" -s "$target" shell /system/bin/device_config is_sync_disabled_for_tests 2>/dev/null | tr -d '\r\n')"
+    printf 'target=%s\nmax_phantom_processes=%s\nsync_disabled=%s\n' "$target" "${value:-unknown}" "${sync:-unknown}"
+}
+
+adb_pair() {
+    local port="${1:-}" code
+    command -v "$ADB_BIN" >/dev/null 2>&1 || { warn "adb is missing; install android-tools."; return 1; }
+    if [ -z "$port" ]; then
+        [ -r /dev/tty ] || { warn "Run adb-pair from an interactive Termux terminal."; return 1; }
+        printf 'Pairing port shown in the Wireless Debugging dialog: ' >/dev/tty
+        IFS= read -r port </dev/tty || return 1
+    fi
+    valid_port "$port" || { warn "Invalid pairing port: $port"; return 1; }
+    [ -r /dev/tty ] || { warn "The pairing code must be entered interactively."; return 1; }
+    printf 'Pairing code (input is hidden): ' >/dev/tty
+    IFS= read -r -s code </dev/tty || return 1
+    printf '\n' >/dev/tty
+    # The code is an argument only for this one process and is never saved.
+    if "$ADB_BIN" pair "127.0.0.1:$port" "$code"; then
+        unset code
+        note "Paired. Return to the main Wireless Debugging screen, then run vm-on."
+    else
+        unset code
+        warn "Pairing failed. Keep the dialog open and verify its current port and code."
+        return 1
+    fi
+}
+
+invoked="$(basename "$0")"
+case "$invoked" in
+    vm-on) command=on ;;
+    vm-off) command=off ;;
+    vm-status) command=status ;;
+    adb-pair) command=pair ;;
+    *) command="${1:-help}"; [ "$#" -eq 0 ] || shift ;;
+esac
+
+case "$command" in
+    on) vm_on "${1:-}" ;;
+    off) vm_off "${1:-}" ;;
+    status) vm_status ;;
+    pair) adb_pair "${1:-}" ;;
+    discover) discover "${1:-}" ;;
+    help|-h|--help)
+        cat <<'EOF'
+Usage (single-line commands in fish or bash):
+  adb-pair [pairing-port]
+  vm-on [127.0.0.1:connection-port]
+  vm-off [127.0.0.1:connection-port]
+  vm-status
+  n8n-adb discover
+vm-on sets max_phantom_processes=2147483647 and
+set_sync_disabled_for_tests=persistent. vm-off restores the defaults.
+Only 127.0.0.1 is scanned; pairing codes are never stored. These commands do
+not root the phone, stop QEMU, or toggle the Android Wireless Debugging switch.
+EOF
+        ;;
+    *) warn "Unknown command: $command"; exit 2 ;;
+esac

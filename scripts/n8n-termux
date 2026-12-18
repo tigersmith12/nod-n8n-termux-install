@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# Host-side launcher for either installation route. Install as n8n-termux and
+# link n8n-up, n8n-down, n8n-status, n8n-logs, and n8n-open to it.
+set -euo pipefail
+
+HOME_DIR="$HOME"
+CONFIG_DIR="${N8N_CONFIG_DIR:-$HOME_DIR/.config/n8n-termux}"
+STATE_DIR="${N8N_STATE_DIR:-$HOME_DIR/.local/share/n8n-termux}"
+PORT=4310
+BASE_URL="http://127.0.0.1:$PORT"
+HEALTH_URL="$BASE_URL/healthz"
+mkdir -p "$CONFIG_DIR" "$STATE_DIR"
+
+log()  { printf '[n8n] %s\n' "$*"; }
+warn() { printf '[n8n] WARNING: %s\n' "$*" >&2; }
+die()  { printf '[n8n] ERROR: %s\n' "$*" >&2; exit 1; }
+
+http_ready() {
+    command -v curl >/dev/null 2>&1 || return 1
+    curl --noproxy '*' -fsS --connect-timeout 2 --max-time 4 "$HEALTH_URL" >/dev/null 2>&1
+}
+
+port_open() {
+    if command -v nmap >/dev/null 2>&1; then
+        nmap -n -sT -PN --max-retries 0 --host-timeout 3s -p "$PORT" 127.0.0.1 2>/dev/null \
+            | awk -v p="$PORT" '$1 == p "/tcp" && $2 == "open" { found=1 } END { exit !found }'
+    else
+        (exec 3<>"/dev/tcp/127.0.0.1/$PORT") >/dev/null 2>&1
+    fi
+}
+
+wake_lock() {
+    if command -v termux-wake-lock >/dev/null 2>&1; then
+        termux-wake-lock >/dev/null 2>&1 || warn "Could not acquire termux-wake-lock; install/open the Termux:API companion app."
+    else
+        warn "termux-wake-lock is unavailable; install the termux-api package and Termux:API app."
+    fi
+}
+
+wake_unlock() {
+    if command -v termux-wake-unlock >/dev/null 2>&1; then
+        termux-wake-unlock >/dev/null 2>&1 || true
+    fi
+}
+
+open_url() {
+    # This function is called only by wait_ready(), after a successful HTTP
+    # health check. Never move this call ahead of the readiness loop.
+    if command -v termux-open-url >/dev/null 2>&1; then
+        termux-open-url "$BASE_URL" || warn "The browser intent failed; open $BASE_URL manually."
+    else
+        warn "termux-open-url is unavailable; open $BASE_URL manually (install Termux:API)."
+    fi
+    log "Ready: $BASE_URL"
+}
+
+read_default_route() {
+    if [ -f "$CONFIG_DIR/active-route" ]; then
+        cat "$CONFIG_DIR/active-route"
+    elif [ -f "$CONFIG_DIR/default-route" ]; then
+        cat "$CONFIG_DIR/default-route"
+    else
+        printf '%s\n' lightweight
+    fi
+}
+
+normalize_route() {
+    case "$1" in
+        lightweight|proot|npm) printf '%s\n' lightweight ;;
+        vm|qemu|docker) printf '%s\n' vm ;;
+        *) return 1 ;;
+    esac
+}
+
+select_route() {
+    local requested="${1:-}" route
+    if [ -n "$requested" ]; then
+        route="$(normalize_route "$requested")" || die "Route must be lightweight or vm."
+    else
+        route="$(read_default_route)"
+        route="$(normalize_route "$route")" || die "No valid default route; pass lightweight or vm."
+    fi
+    if [ ! -f "$CONFIG_DIR/installed-$route" ]; then
+        die "The $route route is not installed. Run bash install.sh --$route first."
+    fi
+    printf '%s\n' "$route"
+}
+
+lightweight_distro() {
+    local file="$CONFIG_DIR/lightweight.conf" distro="n8n"
+    if [ -f "$file" ]; then
+        # The installer writes this small trusted config with shell-quoted values.
+        . "$file"
+        distro="${LIGHTWEIGHT_DISTRO:-n8n}"
+    fi
+    printf '%s\n' "$distro"
+}
+
+lightweight_env_args() {
+    local env_file="$CONFIG_DIR/lightweight.env" line key
+    LIGHTWEIGHT_ENV_ARGS=()
+    [ -f "$env_file" ] || die "Missing $env_file; rerun the lightweight installer."
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|\#*) continue ;;
+            *=*)
+                key="${line%%=*}"
+                case "$key" in
+                    *[!A-Za-z0-9_]*|'') die "Invalid key in $env_file: $key" ;;
+                esac
+                # The generated file uses simple KEY=VALUE assignments. Keep
+                # each assignment as one argv item; no eval or shell expansion.
+                LIGHTWEIGHT_ENV_ARGS+=("$line")
+                ;;
+            *) die "Invalid line in $env_file; use KEY=VALUE assignments." ;;
+        esac
+    done <"$env_file"
+}
+
+LIGHTWEIGHT_PIDFILE="$STATE_DIR/lightweight/n8n.pid"
+LIGHTWEIGHT_LOGFILE="$STATE_DIR/lightweight/n8n.log"
+
+lightweight_read_pid() {
+    local pid=""
+    [ -f "$LIGHTWEIGHT_PIDFILE" ] && pid="$(cat "$LIGHTWEIGHT_PIDFILE" 2>/dev/null)"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$pid"
+}
+
+lightweight_running() {
+    local pid
+    pid="$(lightweight_read_pid)" || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    # A stale PID must never cause us to signal an unrelated Android process.
+    # Fail closed if Android does not let us verify this same-UID process.
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    local cmdline
+    cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+    case "$cmdline" in
+        *proot-distro*|*proot*|*n8n*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+lightweight_start() {
+    local distro pid
+    if lightweight_running; then
+        log "Lightweight n8n is already running (PID $(lightweight_read_pid))."
+        return 0
+    fi
+    rm -f "$LIGHTWEIGHT_PIDFILE"
+    mkdir -p "$STATE_DIR/lightweight"
+    distro="$(lightweight_distro)"
+    lightweight_env_args
+    command -v proot-distro >/dev/null 2>&1 || die "proot-distro is missing; reinstall the lightweight route."
+    command -v setsid >/dev/null 2>&1 || die "setsid is missing; install util-linux so n8n-down can stop the whole proot process group."
+    log "Starting lightweight n8n inside proot-distro ($distro)..."
+    local launcher=(
+        proot-distro login "$distro" -- /usr/bin/env
+        "${LIGHTWEIGHT_ENV_ARGS[@]}" /usr/local/bin/n8n start
+    )
+    # Keep the proot login session alive for the lifetime of n8n. Exiting a
+    # short-lived login after backgrounding inside the guest is not reliable.
+    nohup setsid "${launcher[@]}" >>"$LIGHTWEIGHT_LOGFILE" 2>&1 </dev/null &
+    pid=$!
+    printf '%s\n' "$pid" >"$LIGHTWEIGHT_PIDFILE"
+    sleep 2
+    if ! lightweight_running; then
+        warn "The lightweight proot session exited; recent output follows."
+        tail -n 40 "$LIGHTWEIGHT_LOGFILE" 2>/dev/null || true
+        rm -f "$LIGHTWEIGHT_PIDFILE"
+        return 1
+    fi
+}
+
+lightweight_stop() {
+    local pid pgid i
+    if ! lightweight_running; then
+        rm -f "$LIGHTWEIGHT_PIDFILE"
+        return 0
+    fi
+    pid="$(lightweight_read_pid)"
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | awk '{ print $1 }')"
+    if [ "$pgid" = "$pid" ]; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    else
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    i=0
+    while [ "$i" -lt 20 ] && lightweight_running; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if lightweight_running; then
+        if [ "$pgid" = "$pid" ]; then
+            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+        else
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$LIGHTWEIGHT_PIDFILE"
+}
+
+lightweight_logs() {
+    local lines="${N8N_LOG_LINES:-80}"
+    case "$lines" in ''|*[!0-9]*) lines=80 ;; esac
+    if [ -f "$LIGHTWEIGHT_LOGFILE" ]; then
+        tail -n "$lines" "$LIGHTWEIGHT_LOGFILE"
+    else
+        printf 'No lightweight log yet.\n'
+    fi
+}
+
+vm_command() {
+    local action="$1"
+    [ -x "$HOME_DIR/.local/bin/n8n-vm" ] || die "The VM runtime is missing; rerun bash install.sh --vm."
+    "$HOME_DIR/.local/bin/n8n-vm" "$action"
+}
+
+vm_running() {
+    local pidfile="$STATE_DIR/vm/qemu.pid" pid
+    if [ -f "$CONFIG_DIR/vm.conf" ]; then
+        # The generated config is trusted and may place the VM elsewhere.
+        . "$CONFIG_DIR/vm.conf"
+        pidfile="${PIDFILE:-$pidfile}"
+    fi
+    [ -f "$pidfile" ] || return 1
+    pid="$(cat "$pidfile" 2>/dev/null)"
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null || return 1
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    local cmdline
+    cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
+    case "$cmdline" in *qemu-system-aarch64*) return 0 ;; *) return 1 ;; esac
+}
+
+route_running() {
+    case "$1" in
+        lightweight) lightweight_running ;;
+        vm) vm_running ;;
+        *) return 1 ;;
+    esac
+}
+
+wait_ready() {
+    local route="$1" timeout="${N8N_READY_TIMEOUT:-}"
+    if [ -z "$timeout" ]; then
+        if [ "$route" = vm ]; then timeout=3600; else timeout=300; fi
+    fi
+    case "$timeout" in ''|*[!0-9]*) die "N8N_READY_TIMEOUT must be a positive integer." ;; esac
+    [ "$timeout" -gt 0 ] || die "N8N_READY_TIMEOUT must be greater than zero."
+    local deadline=$((SECONDS + timeout)) waited=0
+    log "Waiting up to ${timeout}s for HTTP readiness at $HEALTH_URL..."
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if http_ready; then
+            open_url
+            return 0
+        fi
+        if [ "$route" = vm ] && ! vm_running; then
+            warn "QEMU exited before n8n became ready. Run n8n-logs vm and n8n-down vm to release the wake lock."
+            return 1
+        fi
+        if [ "$route" = lightweight ] && [ -f "$LIGHTWEIGHT_PIDFILE" ] && ! lightweight_running; then
+            warn "The lightweight process exited before n8n became ready. Run n8n-logs lightweight and n8n-down lightweight."
+            return 1
+        fi
+        sleep 3
+        waited=$((waited + 3))
+        if [ $((waited % 30)) -eq 0 ]; then
+            log "Still waiting (${waited}s elapsed); first VM image pulls can take much longer."
+        fi
+    done
+    warn "Timed out waiting for $HEALTH_URL. The service may still be starting; check n8n-status and n8n-logs $route."
+    return 1
+}
+
+start_route() {
+    local route="$1" active=""
+    [ -f "$CONFIG_DIR/active-route" ] && active="$(cat "$CONFIG_DIR/active-route")"
+    if http_ready; then
+        if [ -n "$active" ] && [ "$active" != "$route" ]; then
+            die "$active is already using port $PORT. Run n8n-down $active first."
+        fi
+        if [ -z "$active" ] && ! route_running "$route"; then
+            die "An unrecognized service is already healthy on port $PORT; stop it before starting $route."
+        fi
+        printf '%s\n' "$route" >"$CONFIG_DIR/active-route"
+        wake_lock
+        wait_ready "$route"
+        return $?
+    fi
+    if port_open; then
+        if [ "$active" = "$route" ]; then
+            log "The selected route is already starting; waiting for readiness."
+        else
+            die "Port $PORT is already in use. Stop the other route or identify the process with nmap -p $PORT 127.0.0.1."
+        fi
+    else
+        wake_lock
+        printf '%s\n' "$route" >"$CONFIG_DIR/active-route"
+        case "$route" in
+            lightweight) lightweight_start ;;
+            vm) vm_command start ;;
+        esac
+    fi
+    wait_ready "$route"
+}
+
+stop_route() {
+    local route="$1"
+    case "$route" in
+        lightweight) lightweight_stop ;;
+        vm) vm_command stop ;;
+    esac
+    rm -f "$CONFIG_DIR/active-route"
+    wake_unlock
+    log "Stopped $route (data and configuration were preserved)."
+}
+
+status_route() {
+    local route="$1" running=1
+    case "$route" in
+        lightweight) lightweight_running && running=0 ;;
+        vm) vm_running && running=0 ;;
+    esac
+    if [ "$running" -eq 0 ]; then log "$route process: running"; else log "$route process: not running"; fi
+    if http_ready; then log "$route HTTP: ready at $BASE_URL"; else log "$route HTTP: not ready at $BASE_URL"; fi
+    return "$running"
+}
+
+logs_route() {
+    local route="$1"
+    case "$route" in
+        lightweight) lightweight_logs ;;
+        vm) vm_command logs ;;
+    esac
+}
+
+show_status_all() {
+    local found=1 route
+    for route in lightweight vm; do
+        if [ -f "$CONFIG_DIR/installed-$route" ]; then
+            status_route "$route" || true
+            found=0
+        fi
+    done
+    [ "$found" -eq 0 ] || die "No route is installed; run bash install.sh first."
+}
+
+# Resolve both direct subcommands and symlink names.
+invoked="$(basename "$0")"
+case "$invoked" in
+    n8n-up|n8n-down|n8n-status|n8n-logs|n8n-open)
+        command="${invoked#n8n-}"
+        ;;
+    *)
+        command="${1:-help}"
+        [ "$#" -eq 0 ] || shift
+        ;;
+esac
+
+case "$command" in
+    up)
+        route="$(select_route "${1:-}")"
+        start_route "$route"
+        ;;
+    down)
+        route="$(select_route "${1:-}")"
+        stop_route "$route"
+        ;;
+    status)
+        if [ "$#" -gt 0 ]; then
+            route="$(select_route "$1")"
+            status_route "$route"
+        else
+            show_status_all
+        fi
+        ;;
+    logs)
+        route="$(select_route "${1:-}")"
+        logs_route "$route"
+        ;;
+    open)
+        route="$(select_route "${1:-}")"
+        if ! http_ready && ! route_running "$route"; then
+            die "$route is not running; use n8n-up $route first."
+        fi
+        wake_lock
+        wait_ready "$route"
+        ;;
+    help|-h|--help)
+        cat <<'EOF'
+Usage (all commands are single-line in fish or bash):
+  n8n-up [lightweight|vm]
+  n8n-down [lightweight|vm]
+  n8n-status [lightweight|vm]
+  n8n-logs [lightweight|vm]
+  n8n-open [lightweight|vm]
+  n8n-termux help
+Environment: N8N_READY_TIMEOUT seconds (default 300 lightweight, 3600 vm).
+EOF
+        ;;
+    *) die "Unknown command: $command (try n8n-termux help)." ;;
+esac
