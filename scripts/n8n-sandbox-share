@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Optional sandbox status/start helper for an existing running QEMU guest.
+set -eu
+usage() {
+    cat <<'HELP'
+Usage: n8n-sandbox-share status|start [--user USER] [--port PORT] [--identity FILE] [--known-hosts FILE]
+
+Connect to an already-running guest through phone-local SSH. 'start' starts
+only existing sandbox API and sandbox-runner-1 containers; it never boots a VM,
+pulls images, generates secrets, changes SSH settings or opens a LAN port.
+Host key must already be trusted. Defaults match the old nod VM (root:2222).
+For a new managed VM use --user n8n --identity PATH --known-hosts PATH.
+The API Docker address may change after container recreation; refresh it.
+HELP
+}
+[ "$#" -gt 0 ] || { usage; exit 2; }
+case "$1" in status|start) action=$1; shift;; -h|--help) usage; exit 0;; *) usage >&2; exit 2;; esac
+user=root; port=2222; identity=; known_hosts=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --user|--port|--identity|--known-hosts)
+            [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+            case "$1" in --user) user=$2;; --port) port=$2;; --identity) identity=$2;; --known-hosts) known_hosts=$2;; esac
+            shift 2;;
+        *) echo "Unknown option: $1" >&2; exit 2;;
+    esac
+done
+case "$user" in ''|*[!a-zA-Z0-9_-]*) echo 'Invalid SSH user.' >&2; exit 2;; esac
+case "$port" in ''|*[!0-9]*) echo 'Invalid SSH port.' >&2; exit 2;; esac
+[ ${#port} -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || { echo 'Invalid SSH port.' >&2; exit 2; }
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+guest_script="$script_dir/sandbox-guest-check.sh"
+[ -f "$guest_script" ] || guest_script="$HOME/.local/lib/n8n-termux/sandbox-guest-check.sh"
+[ -f "$guest_script" ] || { echo 'Guest helper missing; reinstall the VM route.' >&2; exit 1; }
+args=(-T -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -p "$port")
+[ -z "$identity" ] || args+=(-i "$identity")
+[ -z "$known_hosts" ] || args+=(-o "UserKnownHostsFile=$known_hosts" -o GlobalKnownHostsFile=/dev/null)
+exec ssh "${args[@]}" "$user@127.0.0.1" "sh -s -- $action" < "$guest_script"

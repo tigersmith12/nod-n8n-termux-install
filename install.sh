@@ -20,6 +20,7 @@ Options:
   --route NAME                 lightweight, vm, or both.
   --no-start                   Install files but do not start n8n.
   --with-adb-tweaks            After installation, run vm-on (opt-in).
+  --sandbox-share              Install sandbox sharing helpers with the VM route; no LAN changes.
   -y, --yes                    Answer routine prompts with yes; never implies ADB consent.
   -h, --help                   Show this help.
 
@@ -37,6 +38,7 @@ EOF
 ROUTE=""
 NO_START=0
 WITH_ADB_TWEAKS=0
+SANDBOX_SHARE=0
 N8N_ASSUME_YES=0
 export N8N_ASSUME_YES
 
@@ -52,6 +54,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-start) NO_START=1 ;;
         --with-adb-tweaks) WITH_ADB_TWEAKS=1 ;;
+        --sandbox-share) SANDBOX_SHARE=1 ;;
         -y|--yes) N8N_ASSUME_YES=1; export N8N_ASSUME_YES ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'install.sh: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
@@ -118,6 +121,10 @@ if [ -z "$ROUTE" ]; then
     fi
 fi
 
+if [ "$SANDBOX_SHARE" = 1 ] && [ "$ROUTE" = lightweight ]; then
+    n8n_die "--sandbox-share requires --vm or --both; it does not expose ports or configure SSH."
+fi
+
 n8n_log "Selected route: $ROUTE"
 case "$(uname -m)" in
     aarch64|arm64) ;;
@@ -147,6 +154,14 @@ case "$ROUTE" in
         bash "$SCRIPT_DIR/scripts/install-vm.sh"
         ;;
 esac
+
+if [ "$SANDBOX_SHARE" = 1 ]; then
+    n8n_install_managed "$SCRIPT_DIR/scripts/n8n-sandbox-share" "$HOME/.local/bin/n8n-sandbox-share"
+    n8n_install_managed "$SCRIPT_DIR/scripts/sandbox-guest-check.sh" "$HOME/.local/lib/n8n-termux/sandbox-guest-check.sh"
+    n8n_install_managed "$SCRIPT_DIR/scripts/connect-phone-sandbox.ps1" "$HOME/.local/share/n8n-termux/connect-phone-sandbox.ps1" 644
+    n8n_log "Sandbox sharing helpers installed. No LAN exposure or SSH configuration has been changed."
+    n8n_log "See docs/sandbox-sharing.md before connecting a PC."
+fi
 
 if [ "$ROUTE" = both ]; then
     printf '%s\n' lightweight >"$N8N_CONFIG_DIR/default-route"

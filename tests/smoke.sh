@@ -19,7 +19,7 @@ assert_contains() {
 }
 
 printf '1/7  Shell syntax\n'
-for file in "$ROOT/install.sh" "$ROOT"/scripts/*.sh "$ROOT/scripts/n8n-termux" "$ROOT/scripts/n8n-adb" "$ROOT/scripts/n8n-vm" "$ROOT/scripts/n8n-diagnose"; do
+for file in "$ROOT/install.sh" "$ROOT"/scripts/*.sh "$ROOT/scripts/n8n-termux" "$ROOT/scripts/n8n-adb" "$ROOT/scripts/n8n-vm" "$ROOT/scripts/n8n-diagnose" "$ROOT/scripts/n8n-sandbox-share" "$ROOT/scripts/sandbox-guest-check.sh"; do
     bash -n "$file"
 done
 dash -n "$ROOT/scripts/vm-guest-setup.sh"
@@ -197,7 +197,8 @@ bash "$ROOT/tests/lightweight-installer.sh"
 printf '6/7  VM installer, seed, and QEMU argv\n'
 bash "$ROOT/tests/vm-installer.sh"
 
-printf '7/7  Required integration markers\n'
+printf '7/7  Sandbox sharing and required integration markers\n'
+bash "$ROOT/tests/sandbox-share.sh"
 assert_contains "$ROOT/scripts/common.sh" 'allow-external-apps=true'
 assert_contains "$ROOT/scripts/n8n-termux" 'termux-wake-lock'
 assert_contains "$ROOT/scripts/n8n-termux" 'termux-open-url'

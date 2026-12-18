@@ -167,6 +167,7 @@ vm-off
 - [Artifact checks, test results, and unverified device steps](docs/validation.md)
 - [Migrate from the old `nod` VM without deleting it first](docs/migrate-from-old-nod.md)
 - [Diagnose an existing VM without changing it](docs/diagnostics.md)
+- [Share the VM sandbox with PC n8n (opt-in)](docs/sandbox-sharing.md)
 
 ## Verification and scope
 
